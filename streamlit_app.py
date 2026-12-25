@@ -6,6 +6,7 @@ import requests
 import json
 from pathlib import Path
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from ta.momentum import RSIIndicator
 from ta.trend import SMAIndicator
 
@@ -27,7 +28,7 @@ if "capital" not in st.session_state:
     st.session_state.capital = 100000.0
 
 if "cash" not in st.session_state:
-    st.session_state.cash = 100000.0
+    st.session_state.cash = st.session_state.capital
 
 if "positions" not in st.session_state:
     st.session_state.positions = []
@@ -53,7 +54,7 @@ STATE_FILE = Path("paper_trader_state.json")
 def save_state():
     payload = {k: st.session_state[k] for k in
                ("capital", "cash", "positions", "trades", "daily_limit",
-                "max_trades", "investment", "risk_pct")}
+                "max_trades", "investment", "risk_pct", "auto_buy", "auto_sell", "emergency_stop")}
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
     tmp.replace(STATE_FILE)
@@ -67,6 +68,40 @@ if not st.session_state.get("_loaded", False):
         except (OSError, ValueError):
             st.warning("Could not restore saved portfolio; current session remains usable.")
     st.session_state._loaded = True
+
+# Safe defaults for existing portfolios; never auto-enable after an upgrade.
+for key in ("auto_buy", "auto_sell", "emergency_stop"):
+    if key not in st.session_state:
+        st.session_state[key] = False
+
+def toggle_control(key):
+    ss = st.session_state
+    if ss.emergency_stop:
+        ss[key] = False
+    save_state()
+
+def emergency_halt():
+    ss = st.session_state
+    ss.emergency_stop = True
+    ss.auto_buy = False
+    ss.auto_sell = False
+    save_state()
+
+def resume_manual():
+    ss = st.session_state
+    ss.emergency_stop = False
+    ss.auto_buy = False
+    ss.auto_sell = False
+    save_state()
+
+st.sidebar.subheader("Automatic trading switches")
+if st.session_state.emergency_stop:
+    st.sidebar.error("EMERGENCY STOP ACTIVE — all orders paused")
+    st.sidebar.button("Resume in manual mode", on_click=resume_manual)
+else:
+    st.sidebar.toggle("Automatic BUY", key="auto_buy", on_change=toggle_control, args=("auto_buy",))
+    st.sidebar.toggle("Automatic SELL", key="auto_sell", on_change=toggle_control, args=("auto_sell",))
+    st.sidebar.button("🛑 EMERGENCY STOP", on_click=emergency_halt, type="primary")
 
 # ---------------- SETTINGS ----------------
 
@@ -236,12 +271,25 @@ def get_signal(data):
 # ---------------- DAILY RISK CONTROL ----------------
 
 def todays_trades():
-    today = date.today()
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     return [
         t for t in st.session_state.trades
         if t["Date"] == str(today)
     ]
 
+
+def today_ist():
+    return str(datetime.now(ZoneInfo("Asia/Kolkata")).date())
+
+def daily_spent():
+    ss = st.session_state
+    today = today_ist()
+    return sum(p["Entry"] * p["Quantity"] for p in ss.positions if p["Date"] == today) + sum(t["Buy Price"] * t["Quantity"] for t in ss.trades if t.get("Buy Date", t["Date"]) == today)
+
+def daily_entries():
+    ss = st.session_state
+    today = today_ist()
+    return sum(p["Date"] == today for p in ss.positions) + sum(t.get("Buy Date", t["Date"]) == today for t in ss.trades)
 
 def todays_profit():
     return sum(
@@ -270,16 +318,20 @@ def portfolio_value():
 
 # ---------------- DASHBOARD ----------------
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "🏠 Dashboard",
     "🔍 Stock Scanner",
     "💼 Portfolio",
-    "📊 Trade History"
+    "📊 Trade History", "🤖 Auto Paper"
 ])
 
 with tab1:
 
     st.subheader("Trading Dashboard")
+    if st.session_state.emergency_stop:
+        st.error("STOPPED — no manual or automatic orders permitted.")
+    else:
+        st.info(f"Auto BUY: {'ON' if st.session_state.auto_buy else 'OFF'} | Auto SELL: {'ON' if st.session_state.auto_sell else 'OFF'}")
 
     value = portfolio_value()
     profit = value - st.session_state.capital
@@ -307,6 +359,8 @@ with tab1:
         f"₹{st.session_state.cash:,.2f}"
     )
 
+    open_cost = sum(p["Entry"]*p["Quantity"] for p in st.session_state.positions)
+    st.caption(f"Cash = starting capital + realised P/L − open cost. Open cost: ₹{open_cost:,.2f}. Cash is not portfolio value.")
     st.divider()
 
     col1, col2, col3 = st.columns(3)
@@ -432,13 +486,17 @@ with tab2:
             value=1
         )
 
-        if st.button("🟢 Execute Virtual BUY"):
+        if st.button("🟢 Execute Virtual BUY", disabled=st.session_state.emergency_stop):
 
             daily_pnl = todays_profit()
 
-            if daily_pnl <= -st.session_state.daily_limit:
+            if st.session_state.emergency_stop:
+                st.error("Emergency stop active.")
+            elif daily_pnl <= -st.session_state.daily_limit:
                 st.error("Daily loss limit reached.")
 
+            elif daily_entries() >= st.session_state.max_trades:
+                st.error("Daily entry limit reached.")
             elif len(todays_trades()) >= st.session_state.max_trades:
                 st.error("Daily trade limit reached.")
 
@@ -464,7 +522,9 @@ with tab2:
 
                 target = price * 1.06
 
-                if cost > st.session_state.investment:
+                if cost + daily_spent() > st.session_state.investment:
+                    st.error("Daily investment budget exceeded.")
+                elif cost > st.session_state.investment:
                     st.error("Trade exceeds investment per trade.")
 
                 elif cost > st.session_state.cash:
@@ -479,13 +539,12 @@ with tab2:
                         "Quantity": quantity,
                         "Stop Loss": round(stop, 2),
                         "Target": round(target, 2),
-                        "Date": str(date.today())
+                        "Date": str(datetime.now(ZoneInfo("Asia/Kolkata")).date())
                     })
 
                     save_state()
-                    st.success(
-                        f"Virtual BUY completed: {quote['Stock']}"
-                    )
+                    st.success(f"Virtual BUY completed: {quote['Stock']}")
+                    st.rerun()
 
 with tab3:
 
@@ -529,7 +588,7 @@ with tab3:
             [p["Stock"] for p in st.session_state.positions]
         )
 
-        if st.button("🔴 Close Virtual Position"):
+        if st.button("🔴 Close Virtual Position", disabled=st.session_state.emergency_stop):
 
             position = next(
                 p for p in st.session_state.positions
@@ -550,9 +609,10 @@ with tab3:
                 )
 
                 st.session_state.trades.append({
-                    "Date": str(date.today()),
+                    "Date": str(datetime.now(ZoneInfo("Asia/Kolkata")).date()),
                     "Stock": stock_to_sell,
                     "Buy Price": position["Entry"],
+                    "Buy Date": position["Date"],
                     "Sell Price": sell_price,
                     "Quantity": position["Quantity"],
                     "Profit/Loss": round(pnl, 2)
@@ -561,9 +621,8 @@ with tab3:
                 st.session_state.positions.remove(position)
                 save_state()
 
-                st.success(
-                    f"Position closed. P/L: ₹{pnl:,.2f}"
-                )
+                st.success(f"Position closed. P/L: ₹{pnl:,.2f}")
+                st.rerun()
 
             else:
                 st.error("Unable to fetch selling price.")
@@ -596,6 +655,72 @@ with tab4:
 
     else:
         st.info("No completed trades yet.")
+
+
+with tab5:
+    st.subheader("Automatic paper trading — single cycle")
+    ss = st.session_state
+    st.info("Daily closing prices only; no broker orders or background execution. Run one cycle after the current day's candle is available.")
+    if ss.emergency_stop:
+        st.error("Emergency stop active. Resume in manual mode to enable orders.")
+    elif not ss.auto_buy and not ss.auto_sell:
+        st.info("Manual only: use the Stock Scanner to buy and Portfolio to sell.")
+    else:
+        st.write(f"Automatic BUY: {'ON' if ss.auto_buy else 'OFF'} | Automatic SELL: {'ON' if ss.auto_sell else 'OFF'}")
+    symbols = st.multiselect("Auto watchlist", stocks, default=stocks[:10], key="auto_watch")
+    if st.button("Run automatic paper cycle", disabled=ss.emergency_stop or not (ss.auto_buy or ss.auto_sell)):
+        today = today_ist()
+        log = []
+        if ss.auto_sell:
+            for p in list(ss.positions):
+                d = get_stock_data(p["Stock"])
+                if d is None or str(d.index[-1].date()) != today:
+                    log.append(f"{p['Stock']}: exit skipped (missing/stale candle)")
+                    continue
+                q = get_signal(d)
+                price = q["Price"]
+                if price <= p["Stop Loss"] or price >= p["Target"] or q["Signal"] == "SELL":
+                    pnl = round((price-p["Entry"])*p["Quantity"], 2)
+                    ss.cash = round(ss.cash + price*p["Quantity"], 2)
+                    ss.trades.append({"Date": today, "Buy Date": p["Date"], "Stock": p["Stock"], "Buy Price": p["Entry"], "Sell Price": price, "Quantity": p["Quantity"], "Profit/Loss": pnl})
+                    ss.positions.remove(p)
+                    log.append(f"{p['Stock']}: paper SELL, P/L ₹{pnl:.2f}")
+        else:
+            log.append("Automatic SELL disabled.")
+        if ss.auto_buy:
+            for symbol in symbols:
+                if todays_profit() <= -ss.daily_limit or daily_entries() >= ss.max_trades:
+                    log.append("Daily realised-loss or entry limit reached; no new buys.")
+                    break
+                if any(p["Stock"] == symbol for p in ss.positions):
+                    continue
+                d = get_stock_data(symbol)
+                if d is None or str(d.index[-1].date()) != today:
+                    log.append(f"{symbol}: skipped (missing/stale candle)")
+                    continue
+                q = get_signal(d)
+                if q["Signal"] != "BUY":
+                    continue
+                price = q["Price"]
+                qty = int(min(max(0, ss.investment-daily_spent()), ss.cash) // price)
+                if qty < 1:
+                    log.append(f"{symbol}: insufficient daily budget or cash")
+                    continue
+                cost = round(price*qty, 2)
+                if cost > ss.cash:
+                    continue
+                stop = max(price*.97, price-(ss.investment*ss.risk_pct/100)/qty)
+                ss.cash = round(ss.cash-cost, 2)
+                ss.positions.append({"Stock": symbol, "Entry": price, "Quantity": qty, "Stop Loss": round(stop, 2), "Target": round(price*1.06, 2), "Date": today})
+                log.append(f"{symbol}: paper BUY {qty} @ ₹{price:.2f}")
+        else:
+            log.append("Automatic BUY disabled.")
+        save_state()
+        ss.auto_log = log
+        st.rerun()
+    for event in ss.get("auto_log", []):
+        st.write(event)
+    st.metric("Available virtual cash", f"₹{ss.cash:,.2f}")
 
 # ---------------- FOOTER ----------------
 
