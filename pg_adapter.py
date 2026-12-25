@@ -7,8 +7,10 @@ class Row(dict):
         return super().__getitem__(k)
 
 def row_factory(cursor):
-    keys=[d.name for d in cursor.description]
-    return lambda values: Row(zip(keys,values))
+    if cursor.description is None:
+    return lambda values: Row()
+    keys = [d.name for d in cursor.description]
+    return lambda values: Row(zip(keys, values))
 
 class DB:
     def __init__(self):
