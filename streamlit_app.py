@@ -3,6 +3,8 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 import requests
+import json
+from pathlib import Path
 from datetime import date, datetime
 from ta.momentum import RSIIndicator
 from ta.trend import SMAIndicator
@@ -19,6 +21,7 @@ st.title("📈 AI TRADER – NSE 200")
 st.caption("Automated Swing Trading Research & Paper Trading")
 
 st.sidebar.header("⚙️ Trading Control")
+st.caption("Paper simulation only • Daily closing prices may be delayed or stale.")
 
 if "capital" not in st.session_state:
     st.session_state.capital = 100000.0
@@ -43,6 +46,27 @@ if "investment" not in st.session_state:
 
 if "risk_pct" not in st.session_state:
     st.session_state.risk_pct = 2.0
+
+
+# Local persistence: survives reruns/restarts only while the host keeps this file.
+STATE_FILE = Path("paper_trader_state.json")
+def save_state():
+    payload = {k: st.session_state[k] for k in
+               ("capital", "cash", "positions", "trades", "daily_limit",
+                "max_trades", "investment", "risk_pct")}
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+if not st.session_state.get("_loaded", False):
+    if STATE_FILE.exists():
+        try:
+            saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            for k, v in saved.items():
+                st.session_state[k] = v
+        except (OSError, ValueError):
+            st.warning("Could not restore saved portfolio; current session remains usable.")
+    st.session_state._loaded = True
 
 # ---------------- SETTINGS ----------------
 
@@ -83,6 +107,13 @@ st.session_state.max_trades = new_max_trades
 st.session_state.risk_pct = new_risk
 
 st.sidebar.success("PAPER TRADING MODE")
+if st.sidebar.button("Save settings and portfolio"):
+    save_state()
+    st.sidebar.success("Saved locally")
+if STATE_FILE.exists():
+    st.sidebar.download_button("Download portfolio backup",
+        STATE_FILE.read_bytes(), "paper_trader_state.json", "application/json")
+st.sidebar.caption("Local storage may be reset on Streamlit Cloud. Download backups regularly.")
 
 # ---------------- NSE 200 STOCK LIST ----------------
 
@@ -150,7 +181,7 @@ def get_stock_data(symbol):
 
         data = data.dropna(subset=["Close"])
 
-        if len(data) < 50:
+        if len(data) < 60:
             return None
 
         close = data["Close"]
@@ -359,6 +390,7 @@ with tab2:
             )
 
             st.session_state.scan_results = results
+            st.caption("Signals use daily historical candles; not live executable quotes.")
 
         else:
             st.warning("No market data received.")
@@ -385,7 +417,7 @@ with tab2:
         else:
             st.error("Unable to fetch stock data.")
 
-    if "latest_quote" in st.session_state:
+    if "latest_quote" in st.session_state and st.session_state.latest_quote["Stock"] == stock:
         quote = st.session_state.latest_quote
 
         st.write(
@@ -450,6 +482,7 @@ with tab2:
                         "Date": str(date.today())
                     })
 
+                    save_state()
                     st.success(
                         f"Virtual BUY completed: {quote['Stock']}"
                     )
@@ -526,6 +559,7 @@ with tab3:
                 })
 
                 st.session_state.positions.remove(position)
+                save_state()
 
                 st.success(
                     f"Position closed. P/L: ₹{pnl:,.2f}"
@@ -547,6 +581,8 @@ with tab4:
             st.session_state.trades
         )
 
+        st.download_button("Download trade history", history.to_csv(index=False),
+                           "paper_trades.csv", "text/csv")
         st.dataframe(
             history,
             use_container_width=True,
