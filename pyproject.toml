@@ -1,13 +1,15 @@
 [project]
 name = "blank-app-template"
 version = "0.1.0"
-description = "AI Trader NSE 200"
+description = "AI Trader Paper Trading App"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "streamlit>=1.61.1",
-    "pandas"
     "yfinance"
+    "pandas"
+    "numpy"
+    "plotly"
 ]
 
 [tool.uv]
