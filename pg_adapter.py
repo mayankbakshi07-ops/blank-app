@@ -8,7 +8,7 @@ class Row(dict):
 
 def row_factory(cursor):
     if cursor.description is None:
-    return lambda values: Row()
+        return lambda values: Row()
     keys = [d.name for d in cursor.description]
     return lambda values: Row(zip(keys, values))
 
