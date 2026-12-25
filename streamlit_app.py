@@ -16,6 +16,22 @@ st.set_page_config(
     layout="wide"
 )
 
+# Private dashboard access; configure secrets on Streamlit, never in GitHub.
+if not st.session_state.get("dashboard_authenticated"):
+    st.title("AI Trader — private access")
+    password = st.text_input("Dashboard password", type="password")
+    if st.button("Unlock"):
+        import hmac
+        expected = str(st.secrets.get("DASHBOARD_PASSWORD", ""))
+        if expected and hmac.compare_digest(password, expected):
+            st.session_state.dashboard_authenticated = True
+            st.rerun()
+        else:
+            st.error("Incorrect password or dashboard password not configured.")
+    st.stop()
+
+
+
 # ---------------- CONFIGURATION ----------------
 
 st.title("📈 AI TRADER – NSE 200")
@@ -363,11 +379,11 @@ def trail_position(p,price):
 
 # ---------------- DASHBOARD ----------------
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10 = st.tabs([
     "🏠 Dashboard",
     "🔍 Stock Scanner",
     "💼 Portfolio",
-    "📊 Trade History", "🤖 Auto Paper", "🟢 BUY Opportunities", "🏆 Top 5 & Market", "🔴 SELL Opportunities", "📈 Performance & Settings"
+    "📊 Trade History", "🤖 Auto Paper", "🟢 BUY Opportunities", "🏆 Top 5 & Market", "🔴 SELL Opportunities", "📈 Performance & Settings", "⏱ Background Engine"
 ])
 
 with tab1:
@@ -712,76 +728,8 @@ with tab4:
 
 
 with tab5:
-    st.subheader("Automatic paper trading — single cycle")
-    ss = st.session_state
-    st.info("Daily closing prices only; no broker orders or background execution. Run one cycle after the current day's candle is available.")
-    if ss.emergency_stop:
-        st.error("Emergency stop active. Resume in manual mode to enable orders.")
-    elif not ss.auto_buy and not ss.auto_sell:
-        st.info("Manual only: use the Stock Scanner to buy and Portfolio to sell.")
-    else:
-        st.write(f"Automatic BUY: {'ON' if ss.auto_buy else 'OFF'} | Automatic SELL: {'ON' if ss.auto_sell else 'OFF'}")
-    symbols = st.multiselect("Auto watchlist", stocks, default=stocks[:10], key="auto_watch")
-    if st.button("Run automatic paper cycle", disabled=ss.emergency_stop or not (ss.auto_buy or ss.auto_sell)):
-        today = today_ist()
-        log = []
-        if ss.auto_sell:
-            for p in list(ss.positions):
-                d = get_stock_data(p["Stock"])
-                if d is None or str(d.index[-1].date()) != today:
-                    log.append(f"{p['Stock']}: exit skipped (missing/stale candle)")
-                    continue
-                q = get_signal(d)
-                price = q["Price"]
-                if exit_reason(p,q)!="Hold":
-                    pnl = round((price-p["Entry"])*p["Quantity"], 2)
-                    ss.cash = round(ss.cash + price*p["Quantity"], 2)
-                    ss.trades.append({"Date": today, "Buy Date": p["Date"], "Stock": p["Stock"], "Buy Price": p["Entry"], "Sell Price": price, "Quantity": p["Quantity"], "Profit/Loss": pnl})
-                    ss.positions.remove(p)
-                    log.append(f"{p['Stock']}: paper SELL, P/L ₹{pnl:.2f}")
-                elif trail_position(p,price):
-                    log.append(f"{p['Stock']}: trailing stop raised to ₹{p['Stop Loss']:.2f}; next cycle.")
-        else:
-            log.append("Automatic SELL disabled.")
-        if ss.auto_buy:
-            market=nifty_data() if ss.market_gate else None
-            if ss.market_gate and (not market or not market["bullish"] or market["date"]!=today):
-                log.append("Auto BUY paused: current bullish NIFTY trend not confirmed.")
-                symbols=[]
-            for symbol in symbols:
-                if todays_profit() <= -ss.daily_limit or daily_entries() >= ss.max_trades:
-                    log.append("Daily realised-loss or entry limit reached; no new buys.")
-                    break
-                if any(p["Stock"] == symbol for p in ss.positions):
-                    continue
-                d = get_stock_data(symbol)
-                if d is None or str(d.index[-1].date()) != today:
-                    log.append(f"{symbol}: skipped (missing/stale candle)")
-                    continue
-                q = get_signal(d)
-                if q["Signal"] != "BUY":
-                    continue
-                price = q["Price"]
-                qty = int(min(max(0, ss.investment-daily_spent()), ss.cash) // price)
-                if qty < 1:
-                    log.append(f"{symbol}: insufficient daily budget or cash")
-                    continue
-                cost = round(price*qty, 2)
-                if cost > ss.cash:
-                    continue
-                stop = max(price*.97, price-(ss.investment*ss.risk_pct/100)/qty)
-                ss.cash = round(ss.cash-cost, 2)
-                ss.positions.append({"Stock": symbol, "Entry": price, "Quantity": qty, "Stop Loss": round(stop, 2), "Target": round(price*1.06, 2), "Date": today})
-                log.append(f"{symbol}: paper BUY {qty} @ ₹{price:.2f}")
-        else:
-            log.append("Automatic BUY disabled.")
-        save_state()
-        ss.auto_log = log
-        st.rerun()
-    for event in ss.get("auto_log", []):
-        st.write(event)
-    st.metric("Available virtual cash", f"₹{ss.cash:,.2f}")
-
+    st.subheader("Automatic paper trading")
+    st.info("The legacy single-cycle engine is disabled. Use the Background Engine tab below. Manual paper trading remains separate; balances are not shared.")
 
 # ---------------- BUY OPPORTUNITIES / HISTORICAL RESEARCH ----------------
 def buy_condition(row):
@@ -993,3 +941,34 @@ st.caption(
     "AI Trader NSE 200 | Paper Trading Edition | "
     "No real-money orders are placed."
 )
+
+with tab10:
+    st.header("Cloud Paper Trading — GitHub Actions")
+    st.warning("Separate cloud paper account. GitHub Actions scans on schedule; refresh this page to see updates. No broker connection. Default watchlist: 10 stocks.")
+    try:
+        import paper_engine as pe
+        c=pe.connect()
+        ctrl=c.execute("SELECT * FROM controls").fetchone()
+        status=c.execute("SELECT * FROM status").fetchone()
+        cfg=c.execute("SELECT * FROM config").fetchone()
+        a,b=st.columns(2)
+        buy=a.checkbox("Background Auto BUY",value=bool(ctrl["buy"]) and not ctrl["halt"])
+        sell=b.checkbox("Background Auto SELL",value=bool(ctrl["sell"]) and not ctrl["halt"])
+        if st.button("Save background switches",disabled=bool(ctrl["halt"])):
+            c.execute("UPDATE controls SET buy=?,sell=? WHERE id=1",(int(buy),int(sell))); c.commit(); st.rerun()
+        if st.button("⛔ STOP BACKGROUND ENGINE",type="primary"):
+            c.execute("UPDATE controls SET halt=1,buy=0,sell=0 WHERE id=1"); c.commit(); st.rerun()
+        if ctrl["halt"] and st.button("Resume paused, both switches OFF"):
+            c.execute("UPDATE controls SET halt=0,buy=0,sell=0 WHERE id=1"); c.commit(); st.rerun()
+        budget=st.number_input("Background daily budget",min_value=1000.0,value=float(cfg["budget"]))
+        count=st.number_input("Background daily BUY count",min_value=1,max_value=20,value=int(cfg["max_trades"]))
+        loss=st.number_input("Background realised loss limit",min_value=100.0,value=float(cfg["loss_limit"]))
+        if st.button("Save background limits"):
+            c.execute("UPDATE config SET budget=?,max_trades=?,loss_limit=? WHERE id=1",(budget,count,loss)); c.commit()
+        st.metric("Background virtual cash",f"₹{c.execute('SELECT cash FROM account').fetchone()[0]:,.2f}")
+        st.write("Last scan:",status["last_scan"],status["message"])
+        st.write("Open positions", [dict(r) for r in c.execute("SELECT * FROM positions")])
+        st.dataframe([dict(r) for r in c.execute("SELECT * FROM trades ORDER BY id DESC")])
+        c.close()
+    except Exception as e:
+        st.error(f"Background database unavailable: {e}")
