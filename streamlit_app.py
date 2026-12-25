@@ -316,13 +316,58 @@ def portfolio_value():
     return total
 
 
+
+# Advanced paper-only controls
+ss=st.session_state
+for k,v in {"trailing_enabled":False,"trail_pct":3.0,"score_min":75,"market_gate":False,"research_rows":[],"market_snapshot":None}.items():
+    if k not in ss: ss[k]=v
+st.sidebar.subheader("Advanced paper controls")
+st.sidebar.toggle("Trailing stop",key="trailing_enabled")
+st.sidebar.slider("Trailing distance (%)",1.0,10.0,3.0,0.5,key="trail_pct")
+st.sidebar.slider("Minimum research score",0,100,75,5,key="score_min")
+st.sidebar.toggle("Require bullish NIFTY for Auto BUY",key="market_gate")
+st.sidebar.caption("Advanced controls reset after a session restart.")
+
+def research_score(d):
+    x=d.iloc[-1]; price=float(x["Close"])
+    vol=d["Volume"].tail(21); avg=vol.iloc[:-1].mean()
+    checks={"Close above SMA20":price>float(x["SMA20"]),
+            "SMA20 above SMA50":float(x["SMA20"])>float(x["SMA50"]),
+            "RSI 45–68":45<=float(x["RSI"])<=68,
+            "Volume above prior 20-bar mean":bool(pd.notna(avg) and avg>0 and float(vol.iloc[-1])>avg),
+            "Positive 20-bar return":len(d)>20 and price>float(d["Close"].iloc[-21])}
+    return sum(checks.values())*20,checks
+
+@st.cache_data(ttl=300)
+def nifty_data():
+    try:
+        d=yf.download("^NSEI",period="6mo",interval="1d",progress=False,auto_adjust=True)
+        if isinstance(d.columns,pd.MultiIndex): d.columns=d.columns.get_level_values(0)
+        d=d.dropna(subset=["Close"])
+        if len(d)<50:return None
+        close=float(d["Close"].iloc[-1]); mean=float(d["Close"].tail(50).mean())
+        return {"close":close,"mean":mean,"bullish":close>mean,"date":str(d.index[-1].date())}
+    except Exception:return None
+
+def exit_reason(p,q):
+    if q["Price"]<=p["Stop Loss"]:return "Stop loss"
+    if q["Price"]>=p["Target"]:return "Target"
+    if q["Signal"]=="SELL":return "Weak trend"
+    return "Hold"
+
+def trail_position(p,price):
+    old=float(p["Stop Loss"])
+    if st.session_state.trailing_enabled and price>p["Entry"]:
+        p["Stop Loss"]=round(max(old,price*(1-st.session_state.trail_pct/100)),2)
+    return p["Stop Loss"]>old
+
 # ---------------- DASHBOARD ----------------
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "🏠 Dashboard",
     "🔍 Stock Scanner",
     "💼 Portfolio",
-    "📊 Trade History", "🤖 Auto Paper", "🟢 BUY Opportunities"
+    "📊 Trade History", "🤖 Auto Paper", "🟢 BUY Opportunities", "🏆 Top 5 & Market", "🔴 SELL Opportunities", "📈 Performance & Settings"
 ])
 
 with tab1:
@@ -583,6 +628,15 @@ with tab3:
             hide_index=True
         )
 
+        if st.button("Update paper trailing stops",disabled=st.session_state.emergency_stop):
+            count=0
+            for pos in st.session_state.positions:
+                d=get_stock_data(pos["Stock"])
+                if d is not None and str(d.index[-1].date())==today_ist():
+                    count+=int(trail_position(pos,get_signal(d)["Price"]))
+            save_state()
+            st.success(f"{count} stops raised; effective on subsequent exit checks.")
+            st.rerun()
         stock_to_sell = st.selectbox(
             "Choose position to close",
             [p["Stock"] for p in st.session_state.positions]
@@ -679,15 +733,21 @@ with tab5:
                     continue
                 q = get_signal(d)
                 price = q["Price"]
-                if price <= p["Stop Loss"] or price >= p["Target"] or q["Signal"] == "SELL":
+                if exit_reason(p,q)!="Hold":
                     pnl = round((price-p["Entry"])*p["Quantity"], 2)
                     ss.cash = round(ss.cash + price*p["Quantity"], 2)
                     ss.trades.append({"Date": today, "Buy Date": p["Date"], "Stock": p["Stock"], "Buy Price": p["Entry"], "Sell Price": price, "Quantity": p["Quantity"], "Profit/Loss": pnl})
                     ss.positions.remove(p)
                     log.append(f"{p['Stock']}: paper SELL, P/L ₹{pnl:.2f}")
+                elif trail_position(p,price):
+                    log.append(f"{p['Stock']}: trailing stop raised to ₹{p['Stop Loss']:.2f}; next cycle.")
         else:
             log.append("Automatic SELL disabled.")
         if ss.auto_buy:
+            market=nifty_data() if ss.market_gate else None
+            if ss.market_gate and (not market or not market["bullish"] or market["date"]!=today):
+                log.append("Auto BUY paused: current bullish NIFTY trend not confirmed.")
+                symbols=[]
             for symbol in symbols:
                 if todays_profit() <= -ss.daily_limit or daily_entries() >= ss.max_trades:
                     log.append("Daily realised-loss or entry limit reached; no new buys.")
@@ -841,6 +901,89 @@ with tab6:
     else:
         st.info("Select stocks and tap Find BUY Opportunities to scan.")
     st.caption("*Research estimate only: historical target hits ÷ resolved non-overlapping signals from up to 252 eligible signal bars; entry at next daily close, then up to 20 daily bars to hit target or stop. If both hit in one bar, stop wins. Unresolved trades are excluded, which can bias the rate. Expected gross value = hit rate × target gain − remaining rate × stop loss; excludes fees, taxes, slippage and gaps. Current signal uses the latest available daily close and may be delayed or incomplete. Historical adjusted prices and close-based hypothetical entries are not executable quotes. No orders are placed from this tab.")
+
+
+with tab7:
+    st.subheader("🏆 Today's Top 5 & Market Mood")
+    st.caption("Daily-candle research; ranking is not a live recommendation.")
+    watch=st.multiselect("Ranking watchlist",stocks,default=stocks[:10],key="rank_watch")
+    if st.button("Rank stocks and check market"):
+        rows=[]; failures=[]
+        bar=st.progress(0)
+        for i,sym in enumerate(watch):
+            d=get_stock_data(sym)
+            if d is None: failures.append(sym)
+            else:
+                q=get_signal(d); score,reasons=research_score(d)
+                rows.append({"Stock":sym,"Score":score,"Signal":q["Signal"],"Price":q["Price"],"Target":q["Target"],"Stop":q["Stop Loss"],"Date":str(d.index[-1].date()),"Reasons":reasons})
+            bar.progress((i+1)/max(1,len(watch)))
+        st.session_state.research_rows=rows
+        st.session_state.market_snapshot=nifty_data()
+        st.session_state.research_failures=failures
+    m=st.session_state.market_snapshot
+    if m:
+        st.metric("NIFTY 50 last close",f"₹{m['close']:,.2f}",f"{m['close']-m['mean']:+,.2f} vs 50-bar mean")
+        st.write("Bullish trend" if m["bullish"] else "Non-bullish trend")
+        st.caption(f"Candle: {m['date']}. This is a trend proxy, not breadth or volatility.")
+    else: st.info("Run ranking to load market data, or NIFTY data is unavailable.")
+    ranked=sorted([r for r in st.session_state.research_rows if r["Score"]>=st.session_state.score_min],key=lambda r:(r["Score"],r["Stock"]),reverse=True)
+    if ranked:
+        st.dataframe(pd.DataFrame([{k:v for k,v in r.items() if k!="Reasons"} for r in ranked[:5]]),hide_index=True,use_container_width=True)
+        for r in ranked[:5]:
+            with st.expander(f"{r['Stock']} — {r['Score']}/100 | {r['Signal']}"):
+                for name,passed in r["Reasons"].items(): st.write(f"{'✓' if passed else '○'} {name}: {20 if passed else 0}/20")
+                st.write(f"Reference ₹{r['Price']:.2f} · Target ₹{r['Target']:.2f} · Stop ₹{r['Stop']:.2f}")
+                st.caption("20 daily bars is a research horizon, not a predicted holding period.")
+    else: st.info("No ranked stocks yet, or none meets the score filter.")
+    if st.session_state.get("research_failures"): st.caption("Unavailable: "+", ".join(st.session_state.research_failures))
+
+with tab8:
+    st.subheader("🔴 SELL Opportunities — paper holdings")
+    if not st.session_state.positions: st.info("No open positions.")
+    for p in st.session_state.positions:
+        d=get_stock_data(p["Stock"])
+        if d is None:
+            st.warning(f"{p['Stock']}: no price available.")
+            continue
+        q=get_signal(d); pnl=(q["Price"]-p["Entry"])*p["Quantity"]
+        with st.container(border=True):
+            st.markdown(f"### {p['Stock']} — {exit_reason(p,q)}")
+            a,b,c=st.columns(3)
+            a.metric("Last close",f"₹{q['Price']:,.2f}")
+            b.metric("Unrealised gross P/L",f"₹{pnl:,.2f}")
+            c.metric("Stop",f"₹{p['Stop Loss']:,.2f}")
+            st.write(f"Target ₹{p['Target']:,.2f} | Trend {q['Signal']} | Candle {d.index[-1].date()}")
+            st.caption("Alert only; exit through Portfolio or Auto Paper.")
+
+with tab9:
+    st.subheader("📈 Paper Performance & Strategy")
+    st.write("BUY: Close > SMA20 > SMA50 and RSI 45–68. SELL: Close < SMA20 and RSI <45.")
+    st.write("Score: five equal 20-point factors. Target +6%; initial stop −3%. Trailing stops only rise and apply on later exit checks.")
+    st.caption("Score filter applies to research ranking, not automatic orders. Auto Paper remains a manually triggered single cycle.")
+    trades=st.session_state.trades
+    if not trades: st.info("Complete paper trades to see performance.")
+    else:
+        h=pd.DataFrame(trades).copy()
+        h["Date"]=pd.to_datetime(h["Date"]); h=h.sort_values("Date",kind="stable")
+        pnl=pd.to_numeric(h["Profit/Loss"])
+        equity=pd.concat([pd.Series([float(st.session_state.capital)]),float(st.session_state.capital)+pnl.cumsum().reset_index(drop=True)])
+        draw=equity/equity.cummax()-1
+        a,b,c,d=st.columns(4)
+        a.metric("Gross realised P/L",f"₹{pnl.sum():,.2f}")
+        b.metric("Win rate",f"{(pnl>0).mean():.1%}")
+        c.metric("Closed trades",len(h))
+        d.metric("Exit-to-exit drawdown",f"{draw.min():.1%}")
+        a,b,c=st.columns(3)
+        a.metric("Winners",(pnl>0).sum())
+        b.metric("Losers",(pnl<0).sum())
+        c.metric("Average trade",f"₹{pnl.mean():,.2f}")
+        st.line_chart(h.set_index("Date")["Profit/Loss"].cumsum(),y_label="Cumulative gross P/L (₹)")
+        monthly=h.assign(Month=h["Date"].dt.strftime("%Y-%m")).groupby("Month")["Profit/Loss"].sum()
+        st.bar_chart(monthly,y_label="Monthly gross P/L (₹)")
+        by_stock=h.groupby("Stock")["Profit/Loss"].sum().sort_values(ascending=False)
+        st.write("Best / worst aggregate stock:",by_stock.index[0],"/",by_stock.index[-1])
+        st.dataframe(by_stock.rename("Gross P/L").reset_index(),hide_index=True,use_container_width=True)
+        st.caption("Excludes fees, taxes, slippage and intratrade drawdown. No NIFTY benchmark or strategy comparison implemented.")
 
 # ---------------- FOOTER ----------------
 
